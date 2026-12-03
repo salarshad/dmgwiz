@@ -1,11 +1,11 @@
 [package]
 name = "dmgwiz"
 description = "Extract filesystem data from DMG files"
-version = "1.1.1"
+version = "2.0.0"
 authors = ["Felix Seele <fseele@gmail.com>"]
 edition = "2018"
 license = "MIT"
-repository = "https://github.com/citruz/dmgwiz"
+repository = "https://github.com/salarshad/dmgwiz"
 readme = "README.md"
 keywords = ["DMG", "Apple"]
 categories = ["command-line-utilities", "encoding", "filesystem", "parsing"]

@@ -192,7 +192,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "dmgfuse"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "clap",
  "dmgwiz",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "dmgwiz"
-version = "1.1.1"
+version = "2.0.0"
 dependencies = [
  "adc",
  "bincode",
