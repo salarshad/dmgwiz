@@ -1,6 +1,6 @@
 DmgWiz
 ======
-[![CI](https://github.com/citruz/dmgwiz/actions/workflows/main.yml/badge.svg?branch=main)](https://github.com/citruz/dmgwiz/actions/workflows/main.yml)
+[![CI](https://github.com/salarshad/dmgwiz/actions/workflows/main.yml/badge.svg?branch=main)](https://github.com/salarshad/dmgwiz/actions/workflows/main.yml)
 [![crates.io](https://img.shields.io/crates/v/dmgwiz)](https://crates.io/crates/dmgwiz)
 
 DmgWiz lets you extract raw filesystem data from compressed and encrypted DMG files. It started as a [dmg2img](http://vu1tur.eu.org/tools/) clone but has more features and is more secure due to the Rust programming language.
@@ -11,7 +11,16 @@ DmgWiz lets you extract raw filesystem data from compressed and encrypted DMG fi
 
 DmgWiz is both a CLI tool and a Rust crate so it can be integrated into other projects.
 
-**[🚀 &nbsp;&nbsp;Download](https://github.com/citruz/dmgwiz/releases)**
+**[Download Linux binaries from this fork's releases](https://github.com/salarshad/dmgwiz/releases/latest).**
+Choose `linux-x86_64` or `linux-aarch64` to match `uname -m`. Each archive
+contains both `dmgwiz` and `dmgfuse`. Download `SHA256SUMS` alongside the
+archive and run `sha256sum --ignore-missing -c SHA256SUMS` before extracting.
+The binaries are built on Ubuntu 22.04; mounting also needs FUSE as described below.
+
+Maintainers: set both Cargo package versions and update their lockfiles on `main`,
+then select **Actions → Publish Linux release → Run workflow** on `main`.
+The workflow publishes `v<version>` from the selected commit. It never runs on
+pushes, pull requests, or tags and does not replace an existing release.
 
 CLI Usage
 ---------
@@ -239,6 +248,11 @@ reader is constructed; decompression errors are reported when data is read.
 
 Changelog
 ---------
+
+2.0.0
+- First fork release after upstream 1.1.1. Includes the read-only `dmgfuse` frontend,
+  random-access disk reads, and expanded encrypted HFS+ image support.
+- Linux releases include both tools for x86-64 and ARM64.
 
 1.1.1
 - Bump quick-xml to 0.42.0

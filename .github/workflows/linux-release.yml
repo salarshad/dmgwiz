@@ -1,0 +1,84 @@
+name: Publish Linux release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and package both binaries
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          cargo build --release --locked --bin dmgwiz
+          cargo build --release --locked --manifest-path dmgfuse/Cargo.toml --bin dmgfuse
+          bin="$CARGO_TARGET_DIR/release"
+          version=$("$bin/dmgwiz" --version)
+          version=${version#dmgwiz }
+          test "$("$bin/dmgfuse" --version)" = "dmgfuse $version"
+          "$bin/dmgwiz" -q info -p test123 tests/input_hfsj_aes128.dmg
+          bundle="dmgwiz-v${version}-linux-${ARCH}"
+          mkdir -p "$RUNNER_TEMP/$bundle" dist
+          install -m755 "$bin/dmgwiz" "$bin/dmgfuse" "$RUNNER_TEMP/$bundle/"
+          install -m644 README.md LICENSE.md "$RUNNER_TEMP/$bundle/"
+          tar -C "$RUNNER_TEMP" -czf "dist/$bundle.tar.gz" "$bundle"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+      - name: Publish archives and checksums to GitHub Releases
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$(python3 -c 'import tomllib; print(tomllib.load(open("../Cargo.toml", "rb"))["package"]["version"])')"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$GITHUB_SHA" || {
+              echo "::error::Tag $tag already points to a different commit"
+              exit 1
+            }
+          fi
+          archives=("dmgwiz-$tag-linux-x86_64.tar.gz" "dmgwiz-$tag-linux-aarch64.tar.gz")
+          sha256sum "${archives[@]}" > SHA256SUMS
+          gh release create "$tag" "${archives[@]}" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" --generate-notes

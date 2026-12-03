@@ -65,18 +65,18 @@ jobs:
       if: matrix.build == 'stable'
       run: cargo test --locked --manifest-path dmgfuse/Cargo.toml
 
-    - name: Build release binary
-      if: startsWith(matrix.rust, 'stable')
+    - name: Build non-Linux release binary
+      if: startsWith(matrix.rust, 'stable') && !startsWith(matrix.os, 'ubuntu')
       uses: actions-rs/cargo@v1
       with:
         command: build
         args: --release
     - name: Delete intermediate files
-      if: startsWith(matrix.rust, 'stable')
+      if: startsWith(matrix.rust, 'stable') && !startsWith(matrix.os, 'ubuntu')
       run: rm -rf ./target/release/{build,deps,incremental}
       shell: bash
     - name: Upload artifacts
-      if: startsWith(matrix.rust, 'stable')
+      if: startsWith(matrix.rust, 'stable') && !startsWith(matrix.os, 'ubuntu')
       uses: actions/upload-artifact@v4
       with:
         name: dmgwiz_release_${{ matrix.build }}
