@@ -9,6 +9,7 @@ use quick_xml::{events::Event, Reader};
 use serde::{Deserialize, Serialize};
 use std::cmp;
 use std::cmp::Ordering;
+use std::convert::TryFrom;
 use std::fmt;
 use std::io;
 use std::io::prelude::*;
@@ -101,7 +102,7 @@ struct UDIFChecksum {
 
 /// Possible compression types of the BLXChunk
 #[repr(u32)]
-#[derive(FromPrimitive, Debug, PartialEq)]
+#[derive(FromPrimitive, Debug, PartialEq, Clone, Copy)]
 pub enum ChunkType {
     Zero = 0x00000000,
     Raw = 0x00000001,
@@ -288,7 +289,8 @@ macro_rules! printDebug {
 ///
 /// Use the `from_reader` method to parse a DMG from any input stream. Afterwards, partition
 /// information will be available through the `partitions` attribute. Either `extract_all` or
-/// `extract` can be used to retrieve partition data from the image.
+/// `extract_partition` can be used to retrieve partition data from the image.
+/// Use `into_disk_reader` for a lazy, random-access view of the decompressed disk.
 ///
 /// See `main.rs` for a real-world example.
 pub struct DmgWiz<R> {
@@ -296,6 +298,7 @@ pub struct DmgWiz<R> {
     /// Array of partitions
     pub partitions: Vec<Partition>,
     data_offset: u64,
+    sector_count: u64,
     pub verbosity: Verbosity,
 }
 
@@ -416,6 +419,7 @@ where
             input,
             partitions,
             data_offset,
+            sector_count: header.sector_count,
             verbosity,
         })
     }
@@ -582,6 +586,105 @@ where
         Ok(sectors_written as usize * SECTOR_SIZE)
     }
 
+    /// Byte offset and length of a partition within the image returned by `into_disk_reader`
+    pub fn partition_extent(&self, partition_num: usize) -> Result<(u64, u64)> {
+        let table = &self
+            .partitions
+            .get(partition_num)
+            .ok_or(Error::InvalidPartition(partition_num))?
+            .blkx_table;
+        let end = table
+            .sector_number
+            .checked_add(table.sector_count)
+            .and_then(|sectors| sectors.checked_mul(SECTOR_SIZE as u64))
+            .ok_or_else(|| Error::InvalidInput("partition extent overflows".into()))?;
+        let offset = table.sector_number * SECTOR_SIZE as u64;
+        Ok((offset, end - offset))
+    }
+
+    /// Convert into a random-access reader over the whole decompressed disk image
+    ///
+    /// Unlike `extract_all`, nothing is decompressed up front: each `read` only
+    /// decompresses the chunks that overlap the requested range.
+    pub fn into_disk_reader(mut self) -> Result<DiskReader<R>> {
+        let mut chunks = Vec::new();
+        let size = self
+            .sector_count
+            .checked_mul(SECTOR_SIZE as u64)
+            .ok_or_else(|| Error::InvalidInput("disk size overflows".into()))?;
+        let input_size = self.input.seek(SeekFrom::End(0))?;
+        for (partition_num, partition) in self.partitions.iter().enumerate() {
+            let table = &partition.blkx_table;
+            let (partition_offset, partition_length) = self.partition_extent(partition_num)?;
+            if partition_offset + partition_length > size {
+                return Err(Error::InvalidInput("partition extends beyond disk".into()));
+            }
+            for (chunk_num, chunk) in table.chunks.iter().enumerate() {
+                let chunk_type = ChunkType::from_u32(chunk.r#type).ok_or_else(|| {
+                    Error::InvalidInput(format!("unknown chunk type {:#010x}", chunk.r#type))
+                })?;
+                match chunk_type {
+                    ChunkType::Term => break,
+                    ChunkType::Comment => continue,
+                    _ => (),
+                }
+                let end_sector = chunk
+                    .sector_number
+                    .checked_add(chunk.sector_count)
+                    .ok_or_else(|| Error::InvalidInput("chunk extent overflows".into()))?;
+                if end_sector > table.sector_count {
+                    return Err(Error::InvalidInput("chunk extends beyond partition".into()));
+                }
+                // Ranges without stored data read as zeros.
+                if matches!(chunk_type, ChunkType::Zero | ChunkType::Ignore)
+                    || chunk.sector_count == 0
+                {
+                    continue;
+                }
+                let input_offset = self
+                    .data_offset
+                    .checked_add(table.data_offset)
+                    .and_then(|offset| offset.checked_add(chunk.compressed_offset))
+                    .ok_or_else(|| Error::InvalidInput("chunk input offset overflows".into()))?;
+                let input_end = input_offset
+                    .checked_add(chunk.compressed_length)
+                    .ok_or_else(|| Error::InvalidInput("chunk input extent overflows".into()))?;
+                let disk_length = chunk.sector_count * SECTOR_SIZE as u64;
+                if input_end > input_size {
+                    return Err(Error::InvalidInput("chunk extends beyond input".into()));
+                }
+                if chunk_type == ChunkType::Raw && chunk.compressed_length != disk_length {
+                    return Err(Error::InvalidInput(
+                        "raw chunk length does not match sectors".into(),
+                    ));
+                }
+                chunks.push(DiskChunk {
+                    disk_offset: partition_offset + chunk.sector_number * SECTOR_SIZE as u64,
+                    disk_length,
+                    input_offset,
+                    input_length: chunk.compressed_length,
+                    chunk_type,
+                    partition_num,
+                    chunk_num,
+                });
+            }
+        }
+        chunks.sort_by_key(|c| c.disk_offset);
+        if chunks
+            .windows(2)
+            .any(|pair| pair[0].disk_offset + pair[0].disk_length > pair[1].disk_offset)
+        {
+            return Err(Error::InvalidInput("overlapping disk chunks".into()));
+        }
+        Ok(DiskReader {
+            input: self.input,
+            chunks,
+            size,
+            pos: 0,
+            cache: Vec::new(),
+        })
+    }
+
     fn check_encrypted_or(mut input: R, err: Error) -> Error {
         if let Err(err) = input.seek(SeekFrom::Start(0)) {
             return err.into();
@@ -594,6 +697,155 @@ where
             Ok(ref hdr) if hdr.get_signature() == "encrcdsa" => Error::Encrypted,
             _ => err,
         }
+    }
+}
+
+const DISK_READER_CACHED_CHUNKS: usize = 16;
+
+#[derive(Debug)]
+struct DiskChunk {
+    disk_offset: u64,
+    disk_length: u64,
+    input_offset: u64,
+    input_length: u64,
+    chunk_type: ChunkType,
+    partition_num: usize,
+    chunk_num: usize,
+}
+
+/// Random-access (`Read + Seek`) view of the decompressed disk image
+///
+/// Created with `DmgWiz::into_disk_reader`. Up to 16 decompressed chunks are cached;
+/// memory use depends on their sizes. Raw chunks are read directly without caching.
+pub struct DiskReader<R> {
+    input: R,
+    /// data-carrying chunks sorted by `disk_offset`
+    chunks: Vec<DiskChunk>,
+    size: u64,
+    pos: u64,
+    /// (chunk index, decompressed data), most recently used last
+    cache: Vec<(usize, Vec<u8>)>,
+}
+
+impl<R: Read + Seek> DiskReader<R> {
+    /// Size of the decompressed disk image in bytes
+    pub fn len(&self) -> u64 {
+        self.size
+    }
+
+    /// Returns true if the disk image is empty
+    pub fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+
+    /// Returns the cache slot holding the decompressed data of chunk `idx`
+    fn load_chunk(&mut self, idx: usize) -> io::Result<usize> {
+        if let Some(slot) = self.cache.iter().position(|(i, _)| *i == idx) {
+            let entry = self.cache.remove(slot);
+            self.cache.push(entry);
+            return Ok(self.cache.len() - 1);
+        }
+
+        let chunk = &self.chunks[idx];
+        let out_len = usize::try_from(chunk.disk_length)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk is too large"))?;
+        let in_len = usize::try_from(chunk.input_length).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "compressed chunk is too large")
+        })?;
+        self.input.seek(SeekFrom::Start(chunk.input_offset))?;
+        let mut src = BoundedReader {
+            inner: &mut self.input,
+            len: in_len,
+        };
+        let mut out = Vec::new();
+        out.try_reserve_exact(out_len).map_err(io::Error::other)?;
+        out.resize(out_len, 0);
+        let mut dest = Cursor::new(out.as_mut_slice());
+        let res = match chunk.chunk_type {
+            ChunkType::ADC => decode_adc(&mut src, &mut dest),
+            ChunkType::ZLIB => decode_zlib(&mut src, &mut dest),
+            ChunkType::BZLIB => decode_bzlib(&mut src, &mut dest),
+            ChunkType::LZFSE => decode_lzfse(&mut src, &mut dest, out_len),
+            _ => unreachable!(),
+        };
+        let decoded =
+            res.map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        if decoded != out_len {
+            let err = Error::Decompress {
+                partition_num: chunk.partition_num,
+                chunk_num: chunk.chunk_num,
+                chunk_type: chunk.chunk_type,
+            };
+            return Err(io::Error::new(io::ErrorKind::InvalidData, err.to_string()));
+        }
+
+        if self.cache.len() >= DISK_READER_CACHED_CHUNKS {
+            self.cache.remove(0);
+        }
+        self.cache.push((idx, out));
+        Ok(self.cache.len() - 1)
+    }
+}
+
+impl<R: Read + Seek> Read for DiskReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.size || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = cmp::min(buf.len() as u64, self.size - self.pos) as usize;
+        let mut done = 0;
+        while done < want {
+            let off = self.pos + done as u64;
+            let remaining = (want - done) as u64;
+            // number of chunks starting at or before `off`
+            let next = self.chunks.partition_point(|c| c.disk_offset <= off);
+            let hit = next.checked_sub(1).filter(|&i| {
+                let c = &self.chunks[i];
+                off < c.disk_offset + c.disk_length
+            });
+            let n = match hit {
+                Some(idx) => {
+                    let chunk = &self.chunks[idx];
+                    let start = off - chunk.disk_offset;
+                    let n = cmp::min(remaining, chunk.disk_length - start) as usize;
+                    if chunk.chunk_type == ChunkType::Raw {
+                        self.input
+                            .seek(SeekFrom::Start(chunk.input_offset + start))?;
+                        self.input.read_exact(&mut buf[done..done + n])?;
+                    } else {
+                        let slot = self.load_chunk(idx)?;
+                        let start = usize::try_from(start).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "chunk offset is too large")
+                        })?;
+                        buf[done..done + n].copy_from_slice(&self.cache[slot].1[start..start + n]);
+                    }
+                    n
+                }
+                None => {
+                    let gap_end = self.chunks.get(next).map_or(self.size, |c| c.disk_offset);
+                    let n = cmp::min(remaining, gap_end - off) as usize;
+                    buf[done..done + n].fill(0);
+                    n
+                }
+            };
+            done += n;
+        }
+        self.pos += done as u64;
+        Ok(done)
+    }
+}
+
+impl<R> Seek for DiskReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let new_pos = match pos {
+            SeekFrom::Start(val) => i128::from(val),
+            SeekFrom::End(val) => i128::from(self.size) + i128::from(val),
+            SeekFrom::Current(val) => i128::from(self.pos) + i128::from(val),
+        };
+        self.pos = u64::try_from(new_pos).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "seek position is out of range")
+        })?;
+        Ok(self.pos)
     }
 }
 
@@ -694,6 +946,45 @@ fn find_valid_xml_offset<R: Read>(input: R) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_disk_reader_preserves_trailing_zero_sectors() {
+        let input = std::fs::File::open("tests/input_zlib.dmg").unwrap();
+        let mut wiz = DmgWiz::from_reader(input, Verbosity::None).unwrap();
+        let original_size = wiz.sector_count * SECTOR_SIZE as u64;
+        wiz.sector_count += 2;
+        let mut disk = wiz.into_disk_reader().unwrap();
+        assert_eq!(disk.len(), original_size + 1024);
+        disk.seek(SeekFrom::Start(original_size)).unwrap();
+        let mut tail = [1; 1024];
+        disk.read_exact(&mut tail).unwrap();
+        assert_eq!(tail, [0; 1024]);
+    }
+
+    #[test]
+    fn test_disk_reader_rejects_invalid_extents() {
+        for case in 0..4 {
+            let input = std::fs::File::open("tests/input_zlib.dmg").unwrap();
+            let mut wiz = DmgWiz::from_reader(input, Verbosity::None).unwrap();
+            match case {
+                0 => wiz.sector_count = u64::MAX,
+                1 => {
+                    let table = &mut wiz.partitions[0].blkx_table;
+                    table.chunks[0].sector_count = table.sector_count + 1;
+                }
+                2 => wiz.partitions[0].blkx_table.chunks[0].compressed_offset = u64::MAX,
+                3 => {
+                    wiz.partitions[1].blkx_table.sector_number =
+                        wiz.partitions[0].blkx_table.sector_number;
+                }
+                _ => unreachable!(),
+            }
+            assert!(matches!(
+                wiz.into_disk_reader(),
+                Err(Error::InvalidInput(_))
+            ));
+        }
+    }
 
     macro_rules! test_xml_offset {
         ($test_name:ident, $input_xml:expr, $expected_xml_prefix:expr) => {
