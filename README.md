@@ -11,16 +11,96 @@ DmgWiz lets you extract raw filesystem data from compressed and encrypted DMG fi
 
 DmgWiz is both a CLI tool and a Rust crate so it can be integrated into other projects.
 
-**[Download Linux binaries from this fork's releases](https://github.com/salarshad/dmgwiz/releases/latest).**
-Choose `linux-x86_64` or `linux-aarch64` to match `uname -m`. Each archive
-contains both `dmgwiz` and `dmgfuse`. Download `SHA256SUMS` alongside the
-archive and run `sha256sum --ignore-missing -c SHA256SUMS` before extracting.
-The binaries are built on Ubuntu 22.04; mounting also needs FUSE as described below.
+Install and use the Linux release
+---------------------------------
 
-Maintainers: set both Cargo package versions and update their lockfiles on `main`,
-then select **Actions → Publish Linux release → Run workflow** on `main`.
-The workflow publishes `v<version>` from the selected commit. It never runs on
-pushes, pull requests, or tags and does not replace an existing release.
+Each [Linux release](https://github.com/salarshad/dmgwiz/releases/latest) contains
+two executables: **`dmgwiz`** inspects, decrypts, or extracts an image to disk;
+**`dmgfuse`** exposes the disk and its partitions on demand through a read-only mount.
+Neither prebuilt executable requires Rust, Cargo, a C compiler, or OpenSSL development packages.
+
+### Prerequisites
+
+| What you want to do | What you need |
+| --- | --- |
+| Run either v2.0.0 binary | 64-bit Linux (`uname -m` must be `x86_64` or `aarch64`), glibc **2.34 or newer**, `libgcc_s.so.1`, and `liblzma.so.5`. Ubuntu 22.04 and Debian 12 meet the glibc requirement. The archives are not native Alpine/musl builds. |
+| Mount with `dmgfuse` | In addition, kernel FUSE support, read/write access to `/dev/fuse`, and the `fusermount3` helper. **FUSE is not required for `dmgwiz`.** |
+| Browse files inside a mounted partition | Install a filesystem reader for the volume: [hfsfuse](https://github.com/0x09/hfsfuse) for HFS+, or [apfs-fuse](https://github.com/sgan81/apfs-fuse) for APFS. Neither is needed to read the raw `.img` files. |
+
+Check your architecture with `uname -m` and your glibc version with
+`getconf GNU_LIBC_VERSION`. On Ubuntu/Debian, install the runtime libraries
+and the tools used in the download example:
+
+```sh
+sudo apt update
+sudo apt install libc6 libgcc-s1 liblzma5 curl ca-certificates tar gzip coreutils
+```
+
+Only if you want to mount images:
+
+```sh
+sudo apt install fuse3
+command -v fusermount3 && test -r /dev/fuse && test -w /dev/fuse && echo "FUSE available"
+```
+
+If that check fails, verify that FUSE is enabled and your user can access the
+device. In a container the host must also expose `/dev/fuse` and permit FUSE mounts;
+installing `fuse3` inside the container alone is not enough.
+
+### Download, verify, and install
+
+Run this in an **empty download directory**. It selects the archive for your CPU,
+verifies its checksum before extracting, and installs both commands for your user:
+
+```sh
+(
+  set -e
+  version=v2.0.0
+  bundle="dmgwiz-${version}-linux-$(uname -m)"
+  url="https://github.com/salarshad/dmgwiz/releases/download/${version}"
+  curl -fLO "$url/$bundle.tar.gz"
+  curl -fLO "$url/SHA256SUMS"
+  sha256sum --check --ignore-missing SHA256SUMS
+  tar -xzf "$bundle.tar.gz"
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 "$bundle/dmgwiz" "$bundle/dmgfuse" "$HOME/.local/bin/"
+)
+export PATH="$HOME/.local/bin:$PATH"
+dmgwiz --version
+dmgfuse --version
+```
+
+Both should report `2.0.0`. Add the `export PATH=...` line to your shell profile
+if you want the commands available in new terminals. To run without installing,
+use `./dmgwiz` or `./dmgfuse` from inside the extracted directory instead.
+
+### Use the executables
+
+Replace `image.dmg` with your input path. Choose new output filenames:
+`extract` and `decrypt` overwrite existing output files.
+
+```sh
+dmgwiz info image.dmg                       # List partition numbers and names
+dmgwiz extract image.dmg disk.img           # Write the entire raw disk
+dmgwiz extract -n 4 image.dmg partition.img # Use a partition number from info
+```
+
+For an encrypted image, `extract -p` decrypts and extracts in one command.
+Use `decrypt` instead if you want the **decrypted container**, which may still be
+compressed. This Bash example avoids typing the password into shell history;
+`dmgwiz` still receives it as a process argument that other processes may see.
+
+```bash
+read -rsp 'DMG password: ' pw; printf '\n'
+dmgwiz info -p "$pw" encrypted.dmg
+dmgwiz extract -p "$pw" encrypted.dmg disk.img
+# Alternative to extract: dmgwiz decrypt -p "$pw" encrypted.dmg decrypted.dmg
+unset pw
+```
+
+To access the image without writing a full plaintext copy, use `dmgfuse`
+instead. See [Mount](#mount) for plain and encrypted examples, browsing HFS+
+and APFS files, and unmounting.
 
 CLI Usage
 ---------
@@ -88,16 +168,15 @@ This is an **image layer**, not an APFS or HFS+ filesystem implementation.
 To browse the files inside a partition, use an appropriate filesystem driver
 on top of its `.img` file.
 
-### Build
+### Build from source (optional)
 
-Use a current stable Rust toolchain and a C build toolchain for the native
-compression and vendored OpenSSL dependencies. Linux needs FUSE enabled,
-an accessible `/dev/fuse`, and the `fusermount3` helper (typically provided
-by the `fuse3` package). Containers must be explicitly configured for FUSE;
-root inside a container alone is not sufficient.
+Skip this step if you installed the release executables. To build `dmgfuse`
+from a source checkout, use a current stable Rust toolchain and a C build
+toolchain for the native compression and vendored OpenSSL dependencies:
 
 ```sh
 cargo build --release --locked --manifest-path dmgfuse/Cargo.toml
+export PATH="$PWD/dmgfuse/target/release:$PATH"
 ```
 
 The existing `dmgwiz` CLI and library still build without FUSE. `dmgfuse` is a
@@ -109,7 +188,7 @@ Create an empty mount directory and start the frontend in the foreground:
 
 ```sh
 mkdir -p "$HOME/mnt/dmg"
-./dmgfuse/target/release/dmgfuse image.dmg "$HOME/mnt/dmg"
+dmgfuse image.dmg "$HOME/mnt/dmg"
 ```
 
 For an encrypted image, supply its password with `DMGFUSE_PASSWORD` or
@@ -120,7 +199,7 @@ command-line arguments:
 read -rsp 'DMG password: ' DMGFUSE_PASSWORD
 printf '\n'
 export DMGFUSE_PASSWORD
-./dmgfuse/target/release/dmgfuse encrypted.dmg "$HOME/mnt/dmg"
+dmgfuse encrypted.dmg "$HOME/mnt/dmg"
 unset DMGFUSE_PASSWORD
 ```
 
@@ -149,7 +228,7 @@ ls -la "$HOME/mnt/hfs"
 fusermount3 -u "$HOME/mnt/hfs"
 ```
 
-For a local example, use `tests/input_hfsj_aes128.dmg` with its public test
+For a local example in a source checkout, use `tests/input_hfsj_aes128.dmg` with its public test
 password `test123`. Its partition filename is the one above, and the mounted
 volume contains `hello.txt`.
 
@@ -245,6 +324,14 @@ with `DmgWiz::into_disk_reader()`. The returned `DiskReader` implements
 For encrypted inputs, wrap the source in `EncryptedDmgReader` first, as the
 existing CLI does. Partition and chunk extents are checked when the disk
 reader is constructed; decompression errors are reported when data is read.
+
+Publishing a Linux release
+--------------------------
+
+Maintainers: set both Cargo package versions and update their lockfiles on `main`,
+then select **Actions → Publish Linux release → Run workflow** on `main`.
+The workflow publishes `v<version>` from the selected commit. It never runs on
+pushes, pull requests, or tags and does not replace an existing release.
 
 Changelog
 ---------
