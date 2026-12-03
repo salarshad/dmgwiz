@@ -67,6 +67,96 @@ CLI Usage
       -h, --help                   Print help
 
 
+Read-only FUSE mount (experimental)
+-----------------------------------
+
+This fork adds `dmgfuse`, a separate Linux FUSE frontend. It exposes a DMG as
+`disk.img` (the whole disk, including its partition map) and one `N-name.img`
+file per partition. Reads decrypt and decompress data on demand; no complete
+decrypted image is written to disk.
+
+This is an **image layer**, not an APFS or HFS+ filesystem implementation.
+To browse the files inside a partition, use an appropriate filesystem driver
+on top of its `.img` file.
+
+### Build
+
+Use a current stable Rust toolchain and a C build toolchain for the native
+compression and vendored OpenSSL dependencies. Linux needs FUSE enabled,
+an accessible `/dev/fuse`, and the `fusermount3` helper (typically provided
+by the `fuse3` package). Containers must be explicitly configured for FUSE;
+root inside a container alone is not sufficient.
+
+```sh
+cargo build --release --locked --manifest-path dmgfuse/Cargo.toml
+```
+
+The existing `dmgwiz` CLI and library still build without FUSE. `dmgfuse` is a
+separate crate and is not included in the root build.
+
+### Mount
+
+Create an empty mount directory and start the frontend in the foreground:
+
+```sh
+mkdir -p "$HOME/mnt/dmg"
+./dmgfuse/target/release/dmgfuse image.dmg "$HOME/mnt/dmg"
+```
+
+For an encrypted image, supply its password with `DMGFUSE_PASSWORD` or
+`-p PASSWORD`. In Bash, this avoids putting the password in shell history or
+command-line arguments:
+
+```bash
+read -rsp 'DMG password: ' DMGFUSE_PASSWORD
+printf '\n'
+export DMGFUSE_PASSWORD
+./dmgfuse/target/release/dmgfuse encrypted.dmg "$HOME/mnt/dmg"
+unset DMGFUSE_PASSWORD
+```
+
+The command runs until the mount is unmounted from another terminal.
+Environment variables and decrypted memory can still be inspected by
+appropriately privileged processes; this is not a secure-memory guarantee.
+Only the mounting user has access by default.
+
+In another terminal, inspect the image files:
+
+```sh
+ls -l "$HOME/mnt/dmg"
+file "$HOME/mnt/dmg/"*.img
+```
+
+For APFS, install [apfs-fuse](https://github.com/sgan81/apfs-fuse) separately
+and mount the APFS partition as the same user. The example filename below
+matches this repository's `tests/input_aes256.dmg` fixture; choose the
+appropriate filename from `ls` for your image.
+
+```sh
+mkdir -p "$HOME/mnt/apfs"
+apfs-fuse -o ro "$HOME/mnt/dmg/4-disk_image_Apple_APFS_4.img" "$HOME/mnt/apfs"
+ls "$HOME/mnt/apfs/root"
+```
+
+Unmount the filesystem layer before the image layer:
+
+```sh
+fusermount3 -u "$HOME/mnt/apfs"
+fusermount3 -u "$HOME/mnt/dmg"
+```
+
+### Limits
+
+- Read-only; no image modification or filesystem write support.
+- Uses the existing UDIF compression and AES-128/AES-256 v2 encryption support.
+  LZMA, sparse images, and sparse bundles are not supported.
+- Compressed chunks are decoded in full and up to 16 are cached. Memory use
+  depends on chunk sizes; raw chunks are read directly. Concurrent reads share
+  one reader and are serialized.
+- DMG checksums are not verified. The frontend is experimental and should only
+  be used with trusted images; it does not harden every existing image parser.
+- The FUSE frontend is tested on Linux, not Windows or macOS.
+
 Crate Usage
 -----------
 
@@ -77,6 +167,14 @@ Support for encrypted DMGs can be disabled to reduce the compilation time and am
 [dependencies]
 dmgwiz = {version = "0.2", default-features = false}
 ```
+
+For random access in this fork, use `DmgWiz::partition_extent(index)` to obtain
+a partition's disk-relative byte offset and length, then consume the image
+with `DmgWiz::into_disk_reader()`. The returned `DiskReader` implements
+`Read + Seek` over the decompressed disk and exposes its byte size via `len()`.
+For encrypted inputs, wrap the source in `EncryptedDmgReader` first, as the
+existing CLI does. Partition and chunk extents are checked when the disk
+reader is constructed; decompression errors are reported when data is read.
 
 Changelog
 ---------

@@ -1,4 +1,5 @@
 /target
+/dmgfuse/target
 **/*.rs.bk
 *.code-workspace
 .DS_Store

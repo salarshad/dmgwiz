@@ -1,0 +1,13 @@
+[package]
+name = "dmgfuse"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only FUSE driver exposing the partitions of (encrypted) DMG files"
+license = "MIT"
+publish = false
+
+[dependencies]
+dmgwiz = { path = "..", default-features = false, features = ["crypto"] }
+clap = { version = "4.4", features = ["env"] }
+fuser = "0.19"
+libc = "0.2"

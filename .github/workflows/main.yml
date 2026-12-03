@@ -61,6 +61,10 @@ jobs:
       with:
         command: test
 
+    - name: Test FUSE frontend (Linux)
+      if: matrix.build == 'stable'
+      run: cargo test --locked --manifest-path dmgfuse/Cargo.toml
+
     - name: Build release binary
       if: startsWith(matrix.rust, 'stable')
       uses: actions-rs/cargo@v1
@@ -94,6 +98,8 @@ jobs:
       with:
         command: fmt
         args: --all -- --check
+    - name: Check FUSE frontend formatting
+      run: cargo fmt --manifest-path dmgfuse/Cargo.toml -- --check
 
 
   clippy:
@@ -110,3 +116,5 @@ jobs:
     - uses: actions-rs/cargo@v1
       with:
         command: clippy
+    - name: Check FUSE frontend
+      run: cargo clippy --locked --manifest-path dmgfuse/Cargo.toml
