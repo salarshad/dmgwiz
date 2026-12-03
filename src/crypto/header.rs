@@ -15,7 +15,18 @@ pub struct EncryptedDmgHeader {
     pub blocksize: u32,
     pub datasize: u64,
     pub dataoffset: u64,
-    unk6: [u8; 24],
+    pub key_count: u32,
+}
+
+#[derive(Deserialize)]
+pub(super) struct KeyPointer {
+    pub kind: u32,
+    pub offset: u64,
+    pub length: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct PasswordRecord {
     pub kdf_algorithm: u32,
     pub kdf_prng_algorithm: u32,
     pub kdf_iteration_count: u32,
@@ -28,8 +39,6 @@ pub struct EncryptedDmgHeader {
     pub blob_enc_padding: u32,
     pub blob_enc_mode: u32,
     pub encrypted_keyblob_size: u32,
-    pub encrypted_keyblob1: [u8; 32],
-    pub encrypted_keyblob2: [u8; 32],
 }
 
 impl EncryptedDmgHeader {

@@ -15,6 +15,7 @@ itertools = "0.13"
 clap = { version = "4.4", optional = true }
 bincode = "1"
 byteorder = "1"
+crc32fast = "1"
 serde = { version = "1", features = ["derive"] }
 ring = { version = "0.17", optional = true }
 plist = "1.5"
@@ -24,6 +25,7 @@ flate2 = "1"
 bzip2 = "0.4"
 adc = "0.2"
 lzfse = "0.2"
+xz2 = "0.1"
 quick-xml = "0.42.0"
 
 [dependencies.openssl]

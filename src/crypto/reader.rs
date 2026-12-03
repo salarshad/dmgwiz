@@ -13,7 +13,7 @@ use ring::pbkdf2;
 
 static PBKDF2_ALG: pbkdf2::Algorithm = pbkdf2::PBKDF2_HMAC_SHA1;
 
-use super::header::EncryptedDmgHeader;
+use super::header::{EncryptedDmgHeader, KeyPointer, PasswordRecord};
 use crate::{Error, Result, Verbosity};
 
 // how can i use macro from super?
@@ -93,32 +93,6 @@ where
             )));
         }
 
-        if header.blob_enc_algorithm != 17
-            || header.blob_enc_mode != 6
-            || header.blob_enc_padding != 7
-        {
-            return Err(Error::UnsupportedEncryption(format!(
-                "unsupported blob encryption parameters algorithm={} mode={} padding={}",
-                header.blob_enc_algorithm, header.blob_enc_mode, header.blob_enc_padding
-            )));
-        }
-
-        // generate 3des key from password
-        let derived_key = Self::derive_key(&header, password)?;
-        let keyblob = Self::decrypt_keyblob(&header, &derived_key)?;
-
-        // extract aes and hmac keys
-        let aes_key_size: usize = header.data_enc_key_bits as usize / 8;
-        let hmac_key_size: usize = header.hmac_key_bits as usize / 8;
-
-        let aes_key = &keyblob[..aes_key_size];
-        let hmacsha1_key = &keyblob[aes_key_size..aes_key_size + hmac_key_size];
-
-        if verbosity == Verbosity::Debug {
-            println!("aes_key: {:x?}", aes_key);
-            println!("hmacsha1_key: {:x?}", hmacsha1_key);
-        }
-
         let cipher = match header.data_enc_key_bits {
             128 => Cipher::aes_128_cbc(),
             256 => Cipher::aes_256_cbc(),
@@ -129,13 +103,24 @@ where
                 )))
             }
         };
-
+        if header.hmac_key_bits != 160
+            || header.blocksize == 0
+            || !header.blocksize.is_multiple_of(16)
+        {
+            return Err(Error::UnsupportedEncryption(
+                "invalid HMAC key size or AES block size".into(),
+            ));
+        }
+        let aes_len = cipher.key_len();
+        let keyblob = Self::unlock(&mut reader, &header, password, aes_len + 20)?;
         Ok(EncryptedDmgReader {
-            aes_key: aes_key.to_vec(),
-            hmacsha1_key: hmacsha1_key.to_vec(),
+            aes_key: keyblob[..aes_len].to_vec(),
+            hmacsha1_key: keyblob[aes_len..aes_len + 20].to_vec(),
             reader,
             block_cipher: cipher,
-            data_size: header.datasize as usize,
+            data_size: header.datasize.try_into().map_err(|_| {
+                Error::InvalidInput("encrypted image exceeds addressable size".into())
+            })?,
             chunk_size: header.blocksize as usize,
             header,
             cur_pos: 0,
@@ -190,7 +175,58 @@ where
         Ok(bytes_written)
     }
 
-    fn derive_key(header: &EncryptedDmgHeader, password: &str) -> Result<Vec<u8>> {
+    fn unlock(
+        reader: &mut R,
+        header: &EncryptedDmgHeader,
+        password: &str,
+        keys_len: usize,
+    ) -> Result<Vec<u8>> {
+        let decoder = bincode::DefaultOptions::new()
+            .with_big_endian()
+            .with_fixint_encoding();
+        let table = reader.stream_position()?;
+        let end = table
+            .checked_add(20 * u64::from(header.key_count))
+            .ok_or_else(|| Error::InvalidInput("encrypted key table overflow".into()))?;
+        if header.key_count > 1024
+            || end > header.dataoffset
+            || header.dataoffset > reader.seek(SeekFrom::End(0))?
+        {
+            return Err(Error::InvalidInput(
+                "invalid encrypted key table extent".into(),
+            ));
+        }
+        let mut failure = Error::UnsupportedEncryption("no supported password key record".into());
+        for i in 0..header.key_count {
+            reader.seek(SeekFrom::Start(table + 20 * u64::from(i)))?;
+            let pointer: KeyPointer = decoder.deserialize_from(&mut *reader)?;
+            if pointer.kind != 1 {
+                continue;
+            }
+            if pointer.offset < end
+                || pointer.offset > header.dataoffset
+                || pointer.length > header.dataoffset - pointer.offset
+            {
+                return Err(Error::InvalidInput("invalid password record extent".into()));
+            }
+            reader.seek(SeekFrom::Start(pointer.offset))?;
+            let mut slot = reader.by_ref().take(pointer.length);
+            let record: PasswordRecord = decoder.deserialize_from(&mut slot)?;
+            match Self::decrypt_keyblob(&record, &mut slot, password, keys_len) {
+                Ok(keys) => return Ok(keys),
+                Err(Error::InvalidPassword) => failure = Error::InvalidPassword,
+                Err(err @ Error::UnsupportedEncryption(_)) => {
+                    if !matches!(failure, Error::InvalidPassword) {
+                        failure = err;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(failure)
+    }
+
+    fn derive_key(header: &PasswordRecord, password: &str) -> Result<Vec<u8>> {
         if header.kdf_algorithm != 103
             || header.kdf_prng_algorithm != 0
             || header.kdf_salt_len != 20
@@ -217,23 +253,45 @@ where
         Ok(derived_key.to_vec())
     }
 
-    fn decrypt_keyblob(header: &EncryptedDmgHeader, key: &[u8]) -> Result<Vec<u8>> {
-        let cipher = Cipher::des_ede3_cbc();
-        let mut iv = header.blob_enc_iv.to_vec();
-        iv.truncate(header.blob_enc_iv_size.try_into().unwrap());
-
-        // rust does not support static array of > 32 elements
-        let mut encrypted_keyblob = [
-            header.encrypted_keyblob1.to_vec(),
-            header.encrypted_keyblob2.to_vec(),
-        ]
-        .concat();
-        encrypted_keyblob.truncate(header.encrypted_keyblob_size as usize);
-
-        // do decryption
-        let keyblob = openssl_decrypt(cipher, key, Some(&iv), &encrypted_keyblob)
+    fn decrypt_keyblob(
+        record: &PasswordRecord,
+        slot: &mut impl Read,
+        password: &str,
+        keys_len: usize,
+    ) -> Result<Vec<u8>> {
+        let wrapper = (
+            record.blob_enc_algorithm,
+            record.blob_enc_key_bits,
+            record.blob_enc_mode,
+            record.blob_enc_padding,
+            record.blob_enc_iv_size,
+        );
+        let cipher = match wrapper {
+            (17, 192, 6, 7, 8) => Cipher::des_ede3_cbc(),
+            (0x80000001, 192, 6, 7, 8 | 16) => Cipher::aes_192_cbc(),
+            (alg, bits, mode, padding, iv) => {
+                return Err(Error::UnsupportedEncryption(format!(
+                    "password key wrapper: algorithm={alg} bits={bits} mode={mode} padding={padding} iv_size={iv}"
+                )))
+            }
+        };
+        // hdiutil also writes AES wrappers with an 8-byte IV, padded to 16 with zeros.
+        let mut iv = [0; 16];
+        let iv_size = record.blob_enc_iv_size as usize;
+        iv[..iv_size].copy_from_slice(&record.blob_enc_iv[..iv_size]);
+        let blob_len = record.encrypted_keyblob_size as usize;
+        let expected = ((keys_len + 5) / cipher.block_size() + 1) * cipher.block_size();
+        if blob_len != expected {
+            return Err(Error::InvalidInput("invalid wrapped key length".into()));
+        }
+        let mut encrypted = vec![0; blob_len];
+        slot.read_exact(&mut encrypted)?;
+        let key = Self::derive_key(record, password)?;
+        let keyblob = openssl_decrypt(cipher, &key, Some(&iv[..cipher.block_size()]), &encrypted)
             .map_err(|_| Error::InvalidPassword)?;
-
+        if keyblob.get(keys_len..) != Some(b"CKIE\0") {
+            return Err(Error::InvalidPassword);
+        }
         Ok(keyblob)
     }
 

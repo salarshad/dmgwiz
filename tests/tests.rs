@@ -57,8 +57,6 @@ fn test_extract_all_lzfse() {
 }
 
 #[test]
-#[should_panic(expected = "unknown chunk type 0x80000008")]
-// lzma support is not implemented yet
 fn test_extract_all_lzma() {
     extract_all_test("tests/input_lzma.dmg", "tests/tmp_output_lzma.bin")
 }
@@ -149,6 +147,7 @@ fn test_disk_reader() {
         "tests/input_adc.dmg",
         "tests/input_bzip2.dmg",
         "tests/input_lzfse.dmg",
+        "tests/input_lzma.dmg",
     ] {
         let wiz = DmgWiz::from_reader(File::open(input).unwrap(), Verbosity::None).unwrap();
         disk_reader_test(wiz, "tests/output_all.bin");

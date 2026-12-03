@@ -15,10 +15,10 @@ use std::io;
 use std::io::prelude::*;
 use std::io::{BufReader, Cursor, SeekFrom};
 
+#[cfg(feature = "crypto")]
 mod crypto;
 mod error;
-
-use crypto::header::EncryptedDmgHeader;
+mod raw_hfs;
 
 #[cfg(feature = "crypto")]
 pub use crypto::reader::EncryptedDmgReader;
@@ -61,12 +61,6 @@ struct KolyHeader {
     sector_count: u64,
 }
 
-impl KolyHeader {
-    fn get_signature(&self) -> String {
-        self.signature.iter().collect::<String>()
-    }
-}
-
 /// Structure representing a partition of the DMG
 ///
 /// Attributes are extracted from the plist.
@@ -93,7 +87,7 @@ impl fmt::Display for Partition {
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, PartialEq, Debug, Default)]
 struct UDIFChecksum {
     r#type: u32,
     size: u32,
@@ -112,6 +106,7 @@ pub enum ChunkType {
     ZLIB = 0x80000005,
     BZLIB = 0x80000006,
     LZFSE = 0x80000007,
+    LZMA = 0x80000008,
 
     Term = 0xffffffff,
 }
@@ -160,7 +155,7 @@ impl fmt::Display for BLKXChunk {
 
 /// header of the BLXTable
 #[allow(dead_code)]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct BLKXTable {
     /// "mish"
     signature: [char; 4],
@@ -326,25 +321,17 @@ where
     /// };
     /// ```
     pub fn from_reader(mut input: R, verbosity: Verbosity) -> Result<DmgWiz<R>> {
-        // seek to end of file to read koly header
-        input.seek(SeekFrom::End(-0x200))?;
-
-        // try to read header
-        let header: KolyHeader = match bincode::DefaultOptions::new()
+        let trailer = input.seek(SeekFrom::End(-0x200))?;
+        let mut signature = [0; 4];
+        input.read_exact(&mut signature)?;
+        if &signature != b"koly" {
+            return raw_hfs::open(input, trailer + 512, verbosity);
+        }
+        input.seek(SeekFrom::Start(trailer))?;
+        let header: KolyHeader = bincode::DefaultOptions::new()
             .with_big_endian()
             .with_fixint_encoding()
-            .deserialize_from(&mut input)
-        {
-            Err(err) => return Err(DmgWiz::check_encrypted_or(input, err.into())),
-            Ok(val) => val,
-        };
-        if header.get_signature() != "koly" {
-            // check if DMG is encrypted
-            return Err(DmgWiz::check_encrypted_or(
-                input,
-                Error::InvalidInput("could not parse koly header".to_string()),
-            ));
-        }
+            .deserialize_from(&mut input)?;
         if verbosity == Verbosity::Debug {
             println!("{:#?}", header);
         }
@@ -566,6 +553,7 @@ where
                 ChunkType::ZLIB => decode_zlib(&mut chunk_input, &mut output),
                 ChunkType::BZLIB => decode_bzlib(&mut chunk_input, &mut output),
                 ChunkType::LZFSE => decode_lzfse(&mut chunk_input, &mut output, out_len),
+                ChunkType::LZMA => decode_xz(&mut chunk_input, &mut output, out_len),
                 ChunkType::Term => unreachable!(),
             };
 
@@ -684,20 +672,6 @@ where
             cache: Vec::new(),
         })
     }
-
-    fn check_encrypted_or(mut input: R, err: Error) -> Error {
-        if let Err(err) = input.seek(SeekFrom::Start(0)) {
-            return err.into();
-        }
-        match bincode::DefaultOptions::new()
-            .with_big_endian()
-            .with_fixint_encoding()
-            .deserialize_from::<&mut R, EncryptedDmgHeader>(&mut input)
-        {
-            Ok(ref hdr) if hdr.get_signature() == "encrcdsa" => Error::Encrypted,
-            _ => err,
-        }
-    }
 }
 
 const DISK_READER_CACHED_CHUNKS: usize = 16;
@@ -766,6 +740,7 @@ impl<R: Read + Seek> DiskReader<R> {
             ChunkType::ZLIB => decode_zlib(&mut src, &mut dest),
             ChunkType::BZLIB => decode_bzlib(&mut src, &mut dest),
             ChunkType::LZFSE => decode_lzfse(&mut src, &mut dest, out_len),
+            ChunkType::LZMA => decode_xz(&mut src, &mut dest, out_len),
             _ => unreachable!(),
         };
         let decoded =
@@ -873,6 +848,18 @@ fn decode_bzlib<R: Read, W: Write>(src: &mut R, dest: &mut W) -> Result<usize> {
     let mut bz = BzDecoder::new(src);
     let len = io::copy(&mut bz, dest)?;
     Ok(len as usize)
+}
+
+fn decode_xz<R: Read, W: Write>(src: &mut R, dest: &mut W, out_len: usize) -> Result<usize> {
+    // ULMO stores an XZ stream per chunk. Bound both its dictionary and output.
+    let stream = xz2::stream::Stream::new_stream_decoder(64 * 1024 * 1024, 0)
+        .map_err(|err| Error::InvalidInput(format!("XZ decoder: {}", err)))?;
+    let mut decoder = xz2::read::XzDecoder::new_stream(src, stream);
+    let n = io::copy(&mut decoder.by_ref().take(out_len as u64), dest)?;
+    if decoder.read(&mut [0])? != 0 {
+        return Err(Error::InvalidInput("XZ output exceeds chunk extent".into()));
+    }
+    Ok(n as usize)
 }
 
 fn decode_lzfse<R: Read, W: Write>(src: &mut R, dest: &mut W, dest_size: usize) -> Result<usize> {
