@@ -223,10 +223,16 @@ map, the whole `disk.img` is the HFS+ volume and can be used instead.
 
 ```sh
 mkdir -p "$HOME/mnt/hfs"
-hfsfuse -o ro "$HOME/mnt/dmg/4-disk_image_Apple_HFS_4.img" "$HOME/mnt/hfs"
+hfsfuse -o ro,uid="$(id -u)",gid="$(id -g)" \
+  "$HOME/mnt/dmg/4-disk_image_Apple_HFS_4.img" "$HOME/mnt/hfs"
 ls -la "$HOME/mnt/hfs"
 fusermount3 -u "$HOME/mnt/hfs"
 ```
+
+The `uid`/`gid` options make the files appear to be **owned by you**. Without them,
+files from macOS disk images usually show the owner stored on the volume, often uid 99.
+Sandboxed applications such as the Ubuntu **snap of VLC** then cannot open them.
+See [Files open in some apps but not others](#files-open-in-some-apps-but-not-others).
 
 For a local example in a source checkout, use `tests/input_hfsj_aes128.dmg` with its public test
 password `test123`. Its partition filename is the one above, and the mounted
@@ -243,7 +249,8 @@ appropriate filename from `ls` for your image.
 
 ```sh
 mkdir -p "$HOME/mnt/apfs"
-apfs-fuse -o ro "$HOME/mnt/dmg/4-disk_image_Apple_APFS_4.img" "$HOME/mnt/apfs"
+apfs-fuse -o ro,uid="$(id -u)",gid="$(id -g)" \
+  "$HOME/mnt/dmg/4-disk_image_Apple_APFS_4.img" "$HOME/mnt/apfs"
 ls "$HOME/mnt/apfs/root"
 ```
 
@@ -253,6 +260,35 @@ Unmount the filesystem layer before the image layer:
 fusermount3 -u "$HOME/mnt/apfs"
 fusermount3 -u "$HOME/mnt/dmg"
 ```
+
+### Files open in some apps but not others
+
+If text and image files open but videos do not open in VLC, check
+whether VLC is a snap (`snap list vlc`). Ubuntu's App Center installs VLC as a snap.
+Its `home` permission only allows the app to open files in your home folder
+that are **owned by your user**. Other applications can still read the same
+files through their `r--` permissions for other users. The `dmgfuse` image
+files are already owned by you; the filesystem layer is not unless you mount
+it with `uid`/`gid`.
+
+Check the owner shown for the files:
+
+```sh
+ls -ln "$HOME/mnt/hfs"
+```
+
+If the third column is not your user ID (`id -u`; often 99 for HFS+ disk
+images or 501 for APFS), unmount and remount only the filesystem layer with
+`-o ro,uid="$(id -u)",gid="$(id -g)"` as shown above. `dmgfuse` can stay mounted.
+With `sudo`, the kernel log can confirm the snap block:
+
+```sh
+sudo dmesg | grep 'apparmor="DENIED"' | grep -i vlc
+```
+
+Alternatively, install the unconfined package with `sudo apt install vlc` and
+run `/usr/bin/vlc`. This affects permissions only: `dmgfuse` delivers identical
+bytes to all applications.
 
 ### Encrypted HFS+ compatibility
 
